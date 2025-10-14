@@ -57,3 +57,6 @@ Any user can click on the "Transactions" button at the top of the app and view a
 ### v1.3
 - Added error message for failed login due to deactivated account
 - Added "Total Credits in Circulation" feature to admin panel
+
+### v1.4
+- Added colonies for users and colony management in the admin panel
