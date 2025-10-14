@@ -11,7 +11,7 @@
 # |    |  _/\__  \  /    \|  |/ /  \_____  \ |  |/     \|  |  \  | \__  \\   __\/  _ \_  __ \
 # |    |   \ / __ \|   |  \    <   /        \|  |  Y Y  \  |  /  |__/ __ \|  | (  <_> )  | \/
 # |______  /(____  /___|  /__|_ \ /_______  /|__|__|_|  /____/|____(____  /__|  \____/|__|
-#        \/      \/     \/     \/         \/          \/                \/                   v1.3
+#        \/      \/     \/     \/         \/          \/                \/                   v1.4
 #
 # Written by Squ1rr3l
 #
@@ -135,9 +135,33 @@ class Tx(db.Model):
     def amount(self) -> Decimal:
         return Decimal(self.amount_cents) / Decimal(10**DECIMALS)
 
+# ----------------------- Colony Model -----------------------
+class Colony(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(80), unique=True, nullable=False)
+    created_at = db.Column(db.DateTime, default=now_utc)
+
+# Link users -> colony (nullable)
+User.colony_id = db.Column(db.Integer, db.ForeignKey('colony.id'), nullable=True)
+User.colony = db.relationship('Colony', backref='members')
+
 # ----------------------- DB init -----------------------
 with app.app_context():
     db.create_all()
+    # --- MIGRATION HELPERS (SQLite friendly) ---
+    from sqlalchemy import inspect, text
+    insp = inspect(db.engine)
+    tables = insp.get_table_names()
+
+    if 'colony' not in tables:
+        db.create_all()  # creates Colony table
+
+    user_cols = {c['name'] for c in insp.get_columns('user')}
+    if 'colony_id' not in user_cols:
+        # SQLite can't add FK in-place; we add a nullable column for demo purposes.
+        with db.engine.begin() as conn:
+            conn.execute(text('ALTER TABLE user ADD COLUMN colony_id INTEGER'))
+    # -------------------------------------------
     # bootstrap admin if none exists
     if not User.query.filter_by(is_admin=True).first():
         admin = User(username='admin', is_admin=True)
@@ -436,6 +460,108 @@ def admin_move():
         flash(str(e), 'err')
     return redirect(url_for('admin_home'))
 
+from sqlalchemy import func  # (if not already imported)
+
+# ----------------------- Routes: colonies (admin) -----------------------
+@app.route('/admin/colonies')
+@admin_required
+def admin_colonies():
+    # Basic lists
+    colonies = Colony.query.order_by(Colony.name.asc()).all()
+
+    # Totals per colony (active users only)
+    totals = dict(
+        db.session.query(User.colony_id, func.coalesce(func.sum(User.balance_cents), 0))
+        .filter(User.is_active.is_(True))
+        .group_by(User.colony_id)
+        .all()
+    )
+
+    # Active member counts per colony
+    active_counts = dict(
+        db.session.query(User.colony_id, func.count(User.id))
+        .filter(User.is_active.is_(True))
+        .group_by(User.colony_id)
+        .all()
+    )
+
+    return render_page(
+        TPL_COLONIES,
+        title="Colonies",
+        colonies=colonies,
+        totals=totals,
+        active_counts=active_counts,
+    )
+
+@app.route('/admin/colonies/create', methods=['POST'])
+@admin_required
+def admin_colony_create():
+    name = request.form.get('name','').strip()
+    if not name:
+        flash("Colony name required.", 'err')
+        return redirect(url_for('admin_colonies'))
+    if Colony.query.filter(func.lower(Colony.name) == name.lower()).first():
+        flash("Colony name already exists.", 'err')
+        return redirect(url_for('admin_colonies'))
+    c = Colony(name=name)
+    db.session.add(c)
+    db.session.commit()
+    flash("Colony created.", 'ok')
+    return redirect(url_for('admin_colonies'))
+
+@app.route('/admin/colonies/delete', methods=['POST'])
+@admin_required
+def admin_colony_delete():
+    cid = request.form.get('colony_id')
+    c = db.session.get(Colony, int(cid)) if cid else None
+    if not c:
+        flash("Colony not found.", 'err')
+        return redirect(url_for('admin_colonies'))
+    # Unassign all members, then delete
+    for m in c.members:
+        m.colony_id = None
+    db.session.delete(c)
+    db.session.commit()
+    flash("Colony deleted and members unassigned.", 'ok')
+    return redirect(url_for('admin_colonies'))
+
+@app.route('/admin/colonies/assign', methods=['POST'])
+@admin_required
+def admin_colony_assign():
+    identifier = request.form.get('identifier','').strip()  # username OR wallet address
+    cid = request.form.get('colony_id')
+    c = db.session.get(Colony, int(cid)) if cid else None
+    if not c:
+        flash("Colony not found.", 'err')
+        return redirect(url_for('admin_colonies'))
+
+    # Find user by username or wallet (case-insensitive for username; wallet normalized to upper)
+    u = User.query.filter(
+        (User.username.ilike(identifier)) | (User.wallet_address == identifier.upper())
+    ).first()
+    if not u:
+        flash("User not found by that username/address.", 'err')
+        return redirect(url_for('admin_colonies'))
+    u.colony_id = c.id
+    db.session.commit()
+    flash(f"Assigned {u.username} to {c.name}.", 'ok')
+    return redirect(url_for('admin_colonies'))
+
+@app.route('/admin/colonies/unassign', methods=['POST'])
+@admin_required
+def admin_colony_unassign():
+    identifier = request.form.get('identifier','').strip()
+    u = User.query.filter(
+        (User.username.ilike(identifier)) | (User.wallet_address == identifier.upper())
+    ).first()
+    if not u:
+        flash("User not found by that username/address.", 'err')
+        return redirect(url_for('admin_colonies'))
+    u.colony_id = None
+    db.session.commit()
+    flash(f"Unassigned {u.username} from any colony.", 'ok')
+    return redirect(url_for('admin_colonies'))
+
 # ----------------------- Routes: user directory (non-admin search) -----------------------
 @app.route('/directory')
 @login_required
@@ -581,6 +707,14 @@ TPL_DASH = r"""
     <p><span class="muted">Citizen:</span> <strong>{{ user.username }}</strong></p>
     <p><span class="muted">Address:</span> <span class="mono">{{ user.wallet_address }}</span></p>
     <p><span class="muted">Balance:</span> <strong>{{ '%.2f' % user.balance }} {{ CURRENCY }}</strong></p>
+    <p>
+      <span class="muted">Colony:</span>
+      {% if user.colony %}
+        <strong>{{ user.colony.name }}</strong>
+      {% else %}
+        <span class="muted">— Unaffiliated —</span>
+      {% endif %}
+    </p>
   </section>
   <section>
     <h3>Send {{ CURRENCY }}</h3>
@@ -674,6 +808,9 @@ TPL_TXS = r"""
 
 TPL_ADMIN = r"""
 <h2>Command Deck</h2>
+<p style="margin:6px 0 14px 0">
+  <a class="btn" href="{{ url_for('admin_colonies') }}">Manage Colonies</a>
+</p>
 <!-- NEW: Total in Circulation summary -->
 <p style="margin:6px 0 14px 0">
   <span class="tag" style="font-size:14px; padding:6px 10px">
@@ -765,6 +902,69 @@ TPL_ADMIN = r"""
     </table>
   </section>
 </div>
+"""
+
+TPL_COLONIES = r"""
+<h2>Colonies</h2>
+
+<div class="grid grid-2">
+  <section>
+    <h3>Create Colony</h3>
+    <form method="post" action="{{ url_for('admin_colony_create') }}">
+      <label>Name</label>
+      <input name="name" placeholder="e.g., Andromeda Outpost" required />
+      <p><button class="btn btn-ok" type="submit">Create</button></p>
+    </form>
+  </section>
+
+  <section>
+    <h3>Assign / Unassign User</h3>
+    <form method="post" action="{{ url_for('admin_colony_assign') }}">
+      <label>User (username or wallet address)</label>
+      <input name="identifier" placeholder="kara or FCR-ORION-ABCD-1234" required />
+      <label>Colony</label>
+      <select name="colony_id" required>
+        {% for c in colonies %}
+        <option value="{{ c.id }}">{{ c.name }}</option>
+        {% endfor %}
+      </select>
+      <p><button class="btn" type="submit">Assign</button></p>
+    </form>
+
+    <form method="post" action="{{ url_for('admin_colony_unassign') }}">
+      <label>Unassign user (username or wallet address)</label>
+      <input name="identifier" placeholder="kara or FCR-ORION-ABCD-1234" required />
+      <p><button class="btn btn-danger" type="submit">Unassign</button></p>
+    </form>
+  </section>
+</div>
+
+<h3 style="margin-top:18px">Colony Overview</h3>
+<table>
+  <tr>
+    <th>Name</th>
+    <th>Members (active)</th>
+    <th>Total FCR (active members)</th>
+    <th>Actions</th>
+  </tr>
+  {% for c in colonies %}
+  {% set cents = totals.get(c.id, 0) %}
+  {% set active = active_counts.get(c.id, 0) %}
+  <tr>
+    <td>{{ c.name }}</td>
+    <td>{{ active }} active / {{ c.members|length }} total</td>
+    <td>{{ '%.2f' % (cents / 100) }} {{ CURRENCY }}</td>
+    <td>
+      <form method="post" action="{{ url_for('admin_colony_delete') }}" onsubmit="return confirm('Delete colony {{ c.name }}? Members will be unassigned.');">
+        <input type="hidden" name="colony_id" value="{{ c.id }}" />
+        <button class="btn btn-danger" type="submit">Delete</button>
+      </form>
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="4" class="muted">No colonies yet.</td></tr>
+  {% endfor %}
+</table>
 """
 
 TPL_DIRECTORY = r"""
